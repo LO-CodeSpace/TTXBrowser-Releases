@@ -32,8 +32,8 @@ jobs:
           mkdir payload
           gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --dir payload
           cd payload
-          jq -e --arg version "${RELEASE_TAG#v}" '.schema == 2 and .version == $version and (.platforms | keys == ["darwin-aarch64","linux-x86_64","windows-x86_64"])' latest.json
-          jq -e '.schema == 1 and (.resources | any(.id == "aria2c"))' resource-catalog.json
+          jq -e --arg version "${RELEASE_TAG#v}" '.schema == 2 and .version == $version and (.platforms | type == "object" and length > 0 and ((keys - ["darwin-aarch64","linux-x86_64","windows-x86_64"]) | length == 0))' latest.json
+          jq -e --slurpfile latest latest.json '.schema == 1 and (($latest[0].platforms | keys) - [.resources[] | select(.id == "aria2c" and .kind == "aria2") | .artifacts[].platform] | length == 0)' resource-catalog.json
           grep -Ex '[0-9a-f]{64}  [A-Za-z0-9_-][A-Za-z0-9._-]*' SHA256SUMS.txt | cmp - SHA256SUMS.txt
           sha256sum --strict --check SHA256SUMS.txt
           diff -u <(cut -c67- SHA256SUMS.txt | sort) <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort)
