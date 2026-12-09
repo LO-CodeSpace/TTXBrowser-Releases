@@ -1,0 +1,65 @@
+name: Attest launcher release documents
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag (vX.Y.Z)
+        required: true
+        type: string
+
+concurrency:
+  group: attest-launcher-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  attest:
+    if: github.repository == 'LO-CodeSpace/TTXBrowser-Releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the draft and its complete asset set
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            | jq -e '.isDraft and (.isPrerelease | not)'
+          mkdir payload
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --dir payload
+          cd payload
+          jq -e --arg version "${RELEASE_TAG#v}" '.schema == 2 and .version == $version and (.platforms | keys == ["darwin-aarch64","linux-x86_64","windows-x86_64"])' latest.json
+          jq -e '.schema == 1 and (.resources | any(.id == "aria2c"))' resource-catalog.json
+          grep -Ex '[0-9a-f]{64}  [A-Za-z0-9_-][A-Za-z0-9._-]*' SHA256SUMS.txt | cmp - SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
+          diff -u <(cut -c67- SHA256SUMS.txt | sort) <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort)
+          jq -r '.platforms[] | [.sha256, .filename] | join("  ")' latest.json | sha256sum --strict --check
+      - name: Attest latest.json
+        id: latest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: payload/latest.json
+      - name: Attest the resource catalog independently
+        id: catalog
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: payload/resource-catalog.json
+      - name: Verify and upload the attestation bundles
+        env:
+          LATEST_BUNDLE: ${{ steps.latest.outputs.bundle-path }}
+          CATALOG_BUNDLE: ${{ steps.catalog.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          for name in latest.json resource-catalog.json; do
+            bundle="$CATALOG_BUNDLE"
+            if [[ "$name" == latest.json ]]; then bundle="$LATEST_BUNDLE"; fi
+            jq -ces 'if length == 1 then .[0] else error("expected one attestation bundle") end' "$bundle" > "payload/$name.sigstore.json"
+            gh attestation verify "payload/$name" -R "$GITHUB_REPOSITORY" \
+              --bundle "payload/$name.sigstore.json" --source-ref refs/heads/main \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/attest-release.yml"
+          done
+          gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" payload/*.sigstore.json
